@@ -1,4 +1,6 @@
+import math
 import unittest
+
 from speed_estimator import VehicleSpeedEstimator
 
 
@@ -18,6 +20,108 @@ class TestVehicleSpeedEstimator(unittest.TestCase):
         self.assertAlmostEqual(res["pixels_per_sec"], 300.0, places=1)
         self.assertEqual(res["direction"], "EASTBOUND")
         self.assertTrue(self.estimator.is_speeding(1, speed_limit_kmh=60.0))
+
+    def test_initial_frame_schema_and_stationary_direction(self):
+        first = self.estimator.update_track(1, (100, 200))
+        self.assertEqual(
+            set(first.keys()),
+            {"kmh", "mph", "pixels_per_sec", "heading_deg", "direction", "acceleration_mps2"},
+        )
+        self.assertEqual(first["kmh"], 0.0)
+        self.assertEqual(first["direction"], "STATIONARY")
+        self.assertEqual(first["heading_deg"], 0.0)
+        self.assertEqual(first["acceleration_mps2"], 0.0)
+
+        # Stationary across subsequent frames must remain STATIONARY (not EASTBOUND)
+        second = self.estimator.update_track(1, (100, 200))
+        self.assertEqual(second["kmh"], 0.0)
+        self.assertEqual(second["direction"], "STATIONARY")
+        self.assertEqual(second["heading_deg"], 0.0)
+
+    def test_cardinal_directions(self):
+        # Northbound (decreasing Y)
+        self.estimator.update_track(1, (100, 200))
+        north = self.estimator.update_track(1, (100, 190))
+        self.assertEqual(north["direction"], "NORTHBOUND")
+        self.assertAlmostEqual(north["heading_deg"], -90.0, places=1)
+
+        # Southbound (increasing Y)
+        self.estimator.update_track(2, (100, 200))
+        south = self.estimator.update_track(2, (100, 210))
+        self.assertEqual(south["direction"], "SOUTHBOUND")
+        self.assertAlmostEqual(south["heading_deg"], 90.0, places=1)
+
+        # Westbound (decreasing X)
+        self.estimator.update_track(3, (100, 200))
+        west = self.estimator.update_track(3, (90, 200))
+        self.assertEqual(west["direction"], "WESTBOUND")
+        self.assertAlmostEqual(west["heading_deg"], 180.0, places=1)
+
+    def test_variable_timestamps_and_frame_drops(self):
+        # Vehicle moves at constant 300 px/s = 30 m/s = 108 km/h despite dropped frames
+        self.estimator.update_track(1, (100, 200), timestamp=0.0)
+        r1 = self.estimator.update_track(1, (130, 200), timestamp=0.1)  # 30px / 0.1s = 300 px/s
+        r2 = self.estimator.update_track(1, (190, 200), timestamp=0.3)  # 90px / 0.3s = 300 px/s
+
+        self.assertAlmostEqual(r1["kmh"], 108.0, places=2)
+        self.assertAlmostEqual(r2["kmh"], 108.0, places=2)
+        self.assertAlmostEqual(r2["acceleration_mps2"], 0.0, places=2)
+
+        # Vehicle accelerates: over next 0.2s moves extra 100px -> total (290-100)=190px / 0.5s = 380 px/s = 38 m/s
+        # Acceleration = (38.0 - 30.0) / 0.2 = 40.0 m/s^2
+        r3 = self.estimator.update_track(1, (290, 200), timestamp=0.5)
+        self.assertAlmostEqual(r3["pixels_per_sec"], 380.0, places=2)
+        self.assertAlmostEqual(r3["acceleration_mps2"], 40.0, places=2)
+
+    def test_invalid_timestamps_rejected_without_corrupting_track(self):
+        self.estimator.update_track(1, (100, 200), timestamp=1.0)
+        self.estimator.update_track(1, (130, 200), timestamp=1.1)
+
+        with self.assertRaises(ValueError):
+            self.estimator.update_track(1, (140, 200), timestamp=1.1)  # duplicate
+        with self.assertRaises(ValueError):
+            self.estimator.update_track(1, (140, 200), timestamp=0.9)  # out-of-order
+        with self.assertRaises(ValueError):
+            self.estimator.update_track(1, (140, 200), timestamp=math.nan)
+
+        # Valid subsequent frame still computes accurately using uncorrupted history
+        res = self.estimator.update_track(1, (160, 200), timestamp=1.2)
+        self.assertAlmostEqual(res["pixels_per_sec"], 300.0, places=2)
+        self.assertAlmostEqual(res["kmh"], 108.0, places=2)
+
+    def test_homography_projection_and_near_zero_z_guard(self):
+        # Scale X by 2x via homography
+        h_scale = [
+            [2.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+        est = VehicleSpeedEstimator(pixels_per_meter=10.0, fps=10.0, smoothing_window=3, homography_matrix=h_scale)
+        est.update_track(1, (10, 0), timestamp=0.0)
+        res = est.update_track(1, (20, 0), timestamp=0.1)
+        # Projected x moves from 20 to 40 -> 20 px / 0.1 s = 200 px/s = 20 m/s = 72 km/h
+        self.assertAlmostEqual(res["kmh"], 72.0, places=2)
+
+        # Near-zero homogeneous denominator should fall back safely instead of exploding/ZeroDivisionError
+        h_singular = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1e-12],
+        ]
+        est_singular = VehicleSpeedEstimator(homography_matrix=h_singular)
+        self.assertEqual(est_singular._project_point((50, 60)), (50.0, 60.0))
+
+    def test_constructor_validation(self):
+        with self.assertRaises(ValueError):
+            VehicleSpeedEstimator(fps=0.0)
+        with self.assertRaises(ValueError):
+            VehicleSpeedEstimator(fps=-30.0)
+        with self.assertRaises(ValueError):
+            VehicleSpeedEstimator(fps=math.inf)
+        with self.assertRaises(ValueError):
+            VehicleSpeedEstimator(smoothing_window=1)
+        with self.assertRaises(ValueError):
+            VehicleSpeedEstimator(homography_matrix=[[1.0, 0.0], [0.0, 1.0]])
 
     def test_zone_violation_detection(self):
         # Define a square zone around x: [100, 300], y: [100, 300] with 50 km/h limit
@@ -39,6 +143,11 @@ class TestVehicleSpeedEstimator(unittest.TestCase):
         self.assertIsNone(outside_violation)
 
     def test_traffic_flow_analytics(self):
+        # Empty state analytics
+        empty_stats = self.estimator.get_traffic_flow_analytics()
+        self.assertEqual(empty_stats["total_speed_samples"], 0)
+        self.assertEqual(empty_stats["compliance_rate_pct"], 100.0)
+
         # Feed multiple tracks
         # Track 1: 54 km/h (5 px/frame)
         for i in range(5):
@@ -54,10 +163,19 @@ class TestVehicleSpeedEstimator(unittest.TestCase):
         self.assertLessEqual(stats["compliance_rate_pct"], 100.0)
 
     def test_purge_track(self):
-        self.estimator.update_track(9, (100, 100))
+        self.estimator.update_track(9, (100, 100), timestamp=0.0)
+        self.estimator.update_track(9, (110, 100), timestamp=0.1)
         self.assertIn(9, self.estimator.tracks)
         self.estimator.purge_track(9)
         self.assertNotIn(9, self.estimator.tracks)
+        self.assertNotIn(9, self.estimator._track_timestamps)
+        self.assertNotIn(9, self.estimator._last_speeds)
+        self.assertFalse(self.estimator.is_speeding(9))
+
+        # Re-using purged track ID starts fresh without timestamp conflict
+        res = self.estimator.update_track(9, (200, 200), timestamp=0.0)
+        self.assertEqual(res["kmh"], 0.0)
+        self.assertEqual(res["direction"], "STATIONARY")
 
 
 if __name__ == "__main__":
