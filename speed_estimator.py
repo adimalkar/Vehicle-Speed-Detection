@@ -1,5 +1,6 @@
 import math
 from collections import deque
+from collections.abc import Sequence
 from typing import Any
 
 
@@ -47,6 +48,8 @@ class VehicleSpeedEstimator:
         self._last_speeds: dict[int, float] = {}
         # Monitored spatial speed zones
         self.zones: dict[str, dict[str, Any]] = {}
+        # Active (track_id, zone_id) incidents to deduplicate continuous multi-frame violations
+        self._active_zone_violations: dict[tuple[int, str], dict[str, Any]] = {}
         # Logged speeding violations
         self.violations: list[dict[str, Any]] = []
         # Aggregate speed samples for traffic flow analytics
@@ -179,10 +182,55 @@ class VehicleSpeedEstimator:
             return False
         return (last_speed_mps * 3.6) > speed_limit_kmh
 
+    @staticmethod
+    def _classify_severity(excess_kmh: float) -> str:
+        if excess_kmh >= 30.0:
+            return "CRITICAL"
+        if excess_kmh >= 15.0:
+            return "MODERATE"
+        return "MINOR"
+
+    @staticmethod
+    def _point_on_segment(
+        pt: tuple[float, float],
+        seg_start: tuple[float, float],
+        seg_end: tuple[float, float],
+        tol: float = 1e-9,
+    ) -> bool:
+        px, py = pt
+        x1, y1 = seg_start
+        x2, y2 = seg_end
+        if not (
+            min(x1, x2) - tol <= px <= max(x1, x2) + tol
+            and min(y1, y2) - tol <= py <= max(y1, y2) + tol
+        ):
+            return False
+        dx = x2 - x1
+        dy = y2 - y1
+        seg_len = math.hypot(dx, dy)
+        if seg_len <= tol:
+            return math.hypot(px - x1, py - y1) <= tol
+        perp_dist = abs((px - x1) * dy - (py - y1) * dx) / seg_len
+        return perp_dist <= tol
+
+    def _clear_active_zone_violations(
+        self,
+        *,
+        track_id: int | None = None,
+        zone_id: str | None = None,
+    ) -> None:
+        stale_keys = [
+            key
+            for key in self._active_zone_violations
+            if (track_id is None or key[0] == track_id) and (zone_id is None or key[1] == zone_id)
+        ]
+        for key in stale_keys:
+            self._active_zone_violations.pop(key, None)
+
     def define_speed_zone(
         self,
         zone_id: str,
-        polygon_bounds: list[tuple[int, int]],
+        polygon_bounds: Sequence[tuple[float, float]],
         speed_limit_kmh: float,
         description: str = "",
     ) -> None:
@@ -191,21 +239,44 @@ class VehicleSpeedEstimator:
 
         Args:
             zone_id (str): Unique zone identifier (e.g. 'school_zone_1', 'highway_fast_lane').
-            polygon_bounds (list[tuple[int, int]]): Vertices defining the convex/concave zone polygon in pixel coordinates.
-            speed_limit_kmh (float): Posted legal speed limit within this polygon.
+            polygon_bounds (Sequence[tuple[float, float]]): Vertices (>= 3) defining the zone polygon in pixel coordinates.
+            speed_limit_kmh (float): Posted legal speed limit within this polygon (must be positive finite).
             description (str): Human-readable zone description.
         """
+        if not isinstance(zone_id, str) or not zone_id.strip():
+            raise ValueError("zone_id must be a non-empty string")
+        if not math.isfinite(speed_limit_kmh) or speed_limit_kmh <= 0:
+            raise ValueError("speed_limit_kmh must be a positive finite number")
+        if len(polygon_bounds) < 3:
+            raise ValueError("polygon_bounds must contain at least 3 vertices")
+
+        validated_polygon: list[tuple[float, float]] = []
+        for vertex in polygon_bounds:
+            if len(vertex) != 2:
+                raise ValueError("each polygon vertex must be a 2D (x, y) coordinate")
+            vx, vy = float(vertex[0]), float(vertex[1])
+            if not (math.isfinite(vx) and math.isfinite(vy)):
+                raise ValueError("polygon vertex coordinates must be finite")
+            validated_polygon.append((vx, vy))
+
+        self._clear_active_zone_violations(zone_id=zone_id)
         self.zones[zone_id] = {
-            "polygon": polygon_bounds,
-            "speed_limit_kmh": speed_limit_kmh,
+            "polygon": validated_polygon,
+            "speed_limit_kmh": float(speed_limit_kmh),
             "description": description,
         }
 
-    def _point_in_polygon(self, pt: tuple[int, int], polygon: list[tuple[int, int]]) -> bool:
+    def _point_in_polygon(
+        self,
+        pt: tuple[float, float],
+        polygon: Sequence[tuple[float, float]],
+    ) -> bool:
         """
-        Standard ray casting algorithm to determine if a 2D centroid lies inside polygon boundaries.
+        Boundary-inclusive ray casting algorithm to determine if a 2D centroid lies inside or on polygon bounds.
         """
-        x, y = pt
+        x, y = float(pt[0]), float(pt[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return False
         n = len(polygon)
         if n < 3:
             return False
@@ -213,6 +284,8 @@ class VehicleSpeedEstimator:
         p1x, p1y = polygon[0]
         for i in range(1, n + 1):
             p2x, p2y = polygon[i % n]
+            if self._point_on_segment((x, y), (p1x, p1y), (p2x, p2y)):
+                return True
             if y > min(p1y, p2y) and y <= max(p1y, p2y) and x <= max(p1x, p2x):
                 if p1y != p2y:
                     x_inters = (y - p1y) * (p2x - p1x) / (p2y - p1y) + p1x
@@ -224,33 +297,59 @@ class VehicleSpeedEstimator:
     def check_zone_violation(
         self,
         track_id: int,
-        centroid: tuple[int, int],
+        centroid: tuple[float, float],
     ) -> dict[str, Any] | None:
         """
         Checks whether a vehicle centroid is within any defined speed zone and violating that zone's limit.
+
+        When overlapping zones are violated simultaneously, selects the strictest violation
+        (highest excess speed). Continuous multi-frame violations inside the same zone update the
+        active incident's peak speed instead of appending duplicate records to `self.violations`.
         """
         last_speed_mps = self._last_speeds.get(track_id)
         if last_speed_mps is None:
+            self._clear_active_zone_violations(track_id=track_id)
             return None
 
         current_kmh = last_speed_mps * 3.6
+        violated_zones: list[tuple[str, float, float]] = []
 
         for zone_id, zone_data in self.zones.items():
-            if self._point_in_polygon(centroid, zone_data["polygon"]):
-                limit = zone_data["speed_limit_kmh"]
-                if current_kmh > limit:
-                    delta = current_kmh - limit
-                    violation = {
-                        "track_id": track_id,
-                        "zone_id": zone_id,
-                        "speed_kmh": round(current_kmh, 2),
-                        "speed_limit_kmh": round(limit, 2),
-                        "excess_kmh": round(delta, 2),
-                        "severity": "CRITICAL" if delta >= 30.0 else ("MODERATE" if delta >= 15.0 else "MINOR"),
-                    }
-                    self.violations.append(violation)
-                    return violation
-        return None
+            limit = zone_data["speed_limit_kmh"]
+            if current_kmh > limit and self._point_in_polygon(centroid, zone_data["polygon"]):
+                violated_zones.append((zone_id, limit, current_kmh - limit))
+            else:
+                self._active_zone_violations.pop((track_id, zone_id), None)
+
+        if not violated_zones:
+            return None
+
+        best_zone_id, best_limit, best_delta = max(
+            violated_zones,
+            key=lambda item: (item[2], -item[1]),
+        )
+        rounded_speed = round(current_kmh, 2)
+        active_key = (track_id, best_zone_id)
+        existing = self._active_zone_violations.get(active_key)
+
+        if existing is not None:
+            if rounded_speed > existing["speed_kmh"]:
+                existing["speed_kmh"] = rounded_speed
+                existing["excess_kmh"] = round(best_delta, 2)
+                existing["severity"] = self._classify_severity(best_delta)
+            return existing
+
+        violation = {
+            "track_id": track_id,
+            "zone_id": best_zone_id,
+            "speed_kmh": rounded_speed,
+            "speed_limit_kmh": round(best_limit, 2),
+            "excess_kmh": round(best_delta, 2),
+            "severity": self._classify_severity(best_delta),
+        }
+        self._active_zone_violations[active_key] = violation
+        self.violations.append(violation)
+        return violation
 
     def get_traffic_flow_analytics(self, reference_speed_limit_kmh: float = 60.0) -> dict[str, Any]:
         """
@@ -293,4 +392,5 @@ class VehicleSpeedEstimator:
         self.tracks.pop(track_id, None)
         self._track_timestamps.pop(track_id, None)
         self._last_speeds.pop(track_id, None)
+        self._clear_active_zone_violations(track_id=track_id)
 
