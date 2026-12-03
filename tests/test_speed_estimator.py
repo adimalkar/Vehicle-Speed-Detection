@@ -177,6 +177,128 @@ class TestVehicleSpeedEstimator(unittest.TestCase):
         self.assertEqual(res["kmh"], 0.0)
         self.assertEqual(res["direction"], "STATIONARY")
 
+    def test_zone_violation_deduplication_and_peak_update(self):
+        zone_bounds = [(100, 100), (400, 100), (400, 300), (100, 300)]
+        self.estimator.define_speed_zone("school_zone", zone_bounds, speed_limit_kmh=50.0)
+
+        # Frame 0 -> 1: 20 px in 0.1s = 200 px/s = 20 m/s = 72 km/h (MODERATE: +22 km/h)
+        self.estimator.update_track(1, (150, 200), timestamp=0.0)
+        self.estimator.update_track(1, (170, 200), timestamp=0.1)
+        v1 = self.estimator.check_zone_violation(1, (170, 200))
+        self.assertIsNotNone(v1)
+        self.assertEqual(v1["severity"], "MODERATE")
+        self.assertEqual(len(self.estimator.violations), 1)
+
+        # Still inside zone at same speed -> no duplicate violation logged
+        self.estimator.update_track(1, (190, 200), timestamp=0.2)
+        v2 = self.estimator.check_zone_violation(1, (190, 200))
+        self.assertIsNotNone(v2)
+        self.assertEqual(len(self.estimator.violations), 1)
+
+        # Accelerates inside zone: window [0.0..0.3] -> 100 px / 0.3s = 333.33 px/s = 120 km/h (CRITICAL)
+        self.estimator.update_track(1, (250, 200), timestamp=0.3)
+        v3 = self.estimator.check_zone_violation(1, (250, 200))
+        self.assertIsNotNone(v3)
+        self.assertEqual(len(self.estimator.violations), 1)
+        self.assertEqual(v3["severity"], "CRITICAL")
+        self.assertAlmostEqual(v3["speed_kmh"], 120.0, places=1)
+
+        # Slight deceleration while still speeding keeps peak speed of the incident
+        self.estimator.update_track(1, (265, 200), timestamp=0.4)
+        v4 = self.estimator.check_zone_violation(1, (265, 200))
+        self.assertIsNotNone(v4)
+        self.assertAlmostEqual(v4["speed_kmh"], 120.0, places=1)
+        self.assertEqual(len(self.estimator.violations), 1)
+
+        # Exit zone -> clears active state; re-entering while speeding logs a second incident
+        self.assertIsNone(self.estimator.check_zone_violation(1, (450, 200)))
+        v5 = self.estimator.check_zone_violation(1, (270, 200))
+        self.assertIsNotNone(v5)
+        self.assertEqual(len(self.estimator.violations), 2)
+
+        # Purging track also clears active incident so re-using track ID logs a fresh incident
+        self.estimator.purge_track(1)
+        self.estimator.update_track(1, (150, 200), timestamp=1.0)
+        self.estimator.update_track(1, (170, 200), timestamp=1.1)
+        self.assertIsNotNone(self.estimator.check_zone_violation(1, (170, 200)))
+        self.assertEqual(len(self.estimator.violations), 3)
+
+    def test_overlapping_zones_selects_strictest_violation(self):
+        # Define broader corridor (80 km/h) before nested school zone (40 km/h)
+        self.estimator.define_speed_zone(
+            "corridor",
+            [(0, 0), (500, 0), (500, 500), (0, 500)],
+            speed_limit_kmh=80.0,
+        )
+        self.estimator.define_speed_zone(
+            "school_zone",
+            [(100, 100), (300, 100), (300, 300), (100, 300)],
+            speed_limit_kmh=40.0,
+        )
+
+        # 25 px / 0.1s = 250 px/s = 25 m/s = 90 km/h
+        self.estimator.update_track(1, (50, 200), timestamp=0.0)
+        self.estimator.update_track(1, (75, 200), timestamp=0.1)
+
+        # First inside corridor only -> MINOR (+10 km/h)
+        v_corridor = self.estimator.check_zone_violation(1, (75, 200))
+        self.assertEqual(v_corridor["zone_id"], "corridor")
+        self.assertEqual(v_corridor["severity"], "MINOR")
+
+        # Enters nested school_zone -> selects strictest zone (CRITICAL: +50 km/h)
+        v_school = self.estimator.check_zone_violation(1, (200, 200))
+        self.assertEqual(v_school["zone_id"], "school_zone")
+        self.assertEqual(v_school["severity"], "CRITICAL")
+        self.assertEqual(len(self.estimator.violations), 2)
+
+        # Exits school_zone back into corridor without leaving corridor -> still 2 logged incidents
+        v_back = self.estimator.check_zone_violation(1, (350, 200))
+        self.assertEqual(v_back["zone_id"], "corridor")
+        self.assertEqual(len(self.estimator.violations), 2)
+
+    def test_polygon_boundary_and_concave_containment(self):
+        square = [(100, 100), (300, 100), (300, 300), (100, 300)]
+        self.estimator.define_speed_zone("square", square, speed_limit_kmh=50.0)
+        for pt in [(100, 200), (300, 200), (200, 100), (200, 300), (100, 100), (300, 300)]:
+            self.assertTrue(self.estimator._point_in_polygon(pt, square), f"Expected boundary point {pt} inside")
+        for pt in [(99, 200), (301, 200), (200, 99), (200, 301), (math.nan, 200)]:
+            self.assertFalse(self.estimator._point_in_polygon(pt, square), f"Expected point {pt} outside")
+
+        # Concave L-shaped polygon
+        l_shape = [(0, 0), (200, 0), (200, 100), (100, 100), (100, 200), (0, 200)]
+        self.assertTrue(self.estimator._point_in_polygon((50, 50), l_shape))
+        self.assertTrue(self.estimator._point_in_polygon((150, 50), l_shape))
+        self.assertTrue(self.estimator._point_in_polygon((100, 100), l_shape))
+        self.assertFalse(self.estimator._point_in_polygon((150, 150), l_shape))
+
+    def test_define_speed_zone_validation_and_redefinition(self):
+        with self.assertRaises(ValueError):
+            self.estimator.define_speed_zone("   ", [(0, 0), (10, 0), (10, 10)], speed_limit_kmh=50.0)
+        with self.assertRaises(ValueError):
+            self.estimator.define_speed_zone("z1", [(0, 0), (10, 0)], speed_limit_kmh=50.0)
+        with self.assertRaises(ValueError):
+            self.estimator.define_speed_zone("z1", [(0, 0), (10, math.inf), (10, 10)], speed_limit_kmh=50.0)
+        with self.assertRaises(ValueError):
+            self.estimator.define_speed_zone("z1", [(0, 0), (10, 0), (10, 10)], speed_limit_kmh=0.0)
+        with self.assertRaises(ValueError):
+            self.estimator.define_speed_zone("z1", [(0, 0), (10, 0), (10, 10)], speed_limit_kmh=math.nan)
+
+        # Defensive copy prevents external mutation of stored zone polygon
+        bounds = [(0, 0), (200, 0), (200, 200), (0, 200)]
+        self.estimator.define_speed_zone("z1", bounds, speed_limit_kmh=40.0)
+        bounds.clear()
+        self.assertEqual(len(self.estimator.zones["z1"]["polygon"]), 4)
+
+        # Redefining a zone resets active incident state for that zone
+        self.estimator.update_track(1, (50, 50), timestamp=0.0)
+        self.estimator.update_track(1, (70, 50), timestamp=0.1)
+        self.assertIsNotNone(self.estimator.check_zone_violation(1, (70, 50)))
+        self.assertEqual(len(self.estimator.violations), 1)
+        self.estimator.define_speed_zone("z1", [(0, 0), (200, 0), (200, 200), (0, 200)], speed_limit_kmh=30.0)
+        v_redefined = self.estimator.check_zone_violation(1, (70, 50))
+        self.assertEqual(v_redefined["speed_limit_kmh"], 30.0)
+        self.assertEqual(len(self.estimator.violations), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
