@@ -299,6 +299,165 @@ class TestVehicleSpeedEstimator(unittest.TestCase):
         self.assertEqual(v_redefined["speed_limit_kmh"], 30.0)
         self.assertEqual(len(self.estimator.violations), 2)
 
+    def test_extended_constructor_validation_and_homography_copy(self):
+        for bad_ppm in (0.0, -5.0, math.nan, math.inf, True):
+            with self.assertRaises(ValueError):
+                VehicleSpeedEstimator(pixels_per_meter=bad_ppm)
+        for bad_limit in (0.0, -10.0, math.nan, math.inf, True):
+            with self.assertRaises(ValueError):
+                VehicleSpeedEstimator(max_speed_kmh=bad_limit)
+            with self.assertRaises(ValueError):
+                VehicleSpeedEstimator(max_track_gap_sec=bad_limit)
+        with self.assertRaises(ValueError):
+            VehicleSpeedEstimator(fps=True)
+        with self.assertRaises(ValueError):
+            VehicleSpeedEstimator(smoothing_window=True)
+        with self.assertRaises(ValueError):
+            VehicleSpeedEstimator(
+                homography_matrix=[[1.0, 0.0, 0.0], [0.0, math.nan, 0.0], [0.0, 0.0, 1.0]]
+            )
+
+        # Mutating caller's homography matrix after construction must not alter projections
+        h_matrix = [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        est = VehicleSpeedEstimator(homography_matrix=h_matrix)
+        h_matrix[0][0] = 99.0
+        self.assertEqual(est._project_point((10, 5)), (20.0, 5.0))
+
+        # Overflowing projection falls back cleanly to finite input coordinates
+        h_overflow = [[1e308, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1e-8]]
+        est_overflow = VehicleSpeedEstimator(homography_matrix=h_overflow)
+        self.assertEqual(est_overflow._project_point((10.0, 20.0)), (10.0, 20.0))
+
+    def test_invalid_centroids_rejected_atomically_without_poisoning_state(self):
+        # Malformed or non-finite centroids on a brand-new track must not leak empty deques
+        for bad_pt in ((math.nan, 200.0), (100.0, math.inf), (100.0,), "12", (True, 200.0)):
+            with self.assertRaises(ValueError):
+                self.estimator.update_track(99, bad_pt, timestamp=0.0)
+            self.assertNotIn(99, self.estimator.tracks)
+            self.assertNotIn(99, self.estimator._track_timestamps)
+
+        # Valid track remains uncorrupted when a bad centroid arrives mid-stream
+        self.estimator.update_track(1, (100.0, 200.0), timestamp=0.0)
+        self.estimator.update_track(1, (110.0, 200.0), timestamp=0.1)
+        with self.assertRaises(ValueError):
+            self.estimator.update_track(1, (math.nan, 200.0), timestamp=0.2)
+
+        res = self.estimator.update_track(1, (120.0, 200.0), timestamp=0.2)
+        self.assertAlmostEqual(res["kmh"], 36.0, places=2)
+        self.assertTrue(all(math.isfinite(s) for s in self.estimator.all_recorded_speeds))
+
+        # Invalid speed limit parameters in query/analytics methods are rejected
+        with self.assertRaises(ValueError):
+            self.estimator.is_speeding(1, speed_limit_kmh=math.nan)
+        with self.assertRaises(ValueError):
+            self.estimator.get_traffic_flow_analytics(reference_speed_limit_kmh=0.0)
+
+        # Zone checks reject malformed coordinates cleanly and clear on non-finite centroids
+        self.estimator.define_speed_zone("z1", [(0, 0), (300, 0), (300, 300), (0, 300)], speed_limit_kmh=20.0)
+        self.assertIsNotNone(self.estimator.check_zone_violation(1, (120.0, 200.0)))
+        with self.assertRaises(ValueError):
+            self.estimator.check_zone_violation(1, (120.0,))
+        self.assertIn((1, "z1"), self.estimator._active_zone_violations)
+        self.assertIsNone(self.estimator.check_zone_violation(1, (math.nan, 200.0)))
+        self.assertNotIn((1, "z1"), self.estimator._active_zone_violations)
+
+    def test_outlier_rejection_and_two_frame_reanchor(self):
+        est = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=5,
+            max_speed_kmh=180.0,
+        )
+        # Steady 36 km/h (10 px per 0.1s)
+        est.update_track(1, (100.0, 200.0), timestamp=0.0)
+        r1 = est.update_track(1, (110.0, 200.0), timestamp=0.1)
+        self.assertAlmostEqual(r1["kmh"], 36.0, places=2)
+
+        # Single-frame teleportation glitch (500 px in 0.1s = 1800 km/h) is held, not recorded
+        r_glitch = est.update_track(1, (610.0, 200.0), timestamp=0.2)
+        self.assertAlmostEqual(r_glitch["kmh"], 36.0, places=2)
+        self.assertEqual(r_glitch["acceleration_mps2"], 0.0)
+        self.assertEqual(len(est.all_recorded_speeds), 1)
+
+        # Monotonicity still respects the timestamp of the rejected observation
+        with self.assertRaises(ValueError):
+            est.update_track(1, (120.0, 200.0), timestamp=0.2)
+
+        # Next valid frame resumes cleanly from (110, 200) -> (130, 200) over 0.3s = 36 km/h
+        r_resume = est.update_track(1, (130.0, 200.0), timestamp=0.3)
+        self.assertAlmostEqual(r_resume["kmh"], 36.0, places=2)
+        self.assertEqual(len(est.all_recorded_speeds), 2)
+
+        # Two consecutive consistent detections at a new location (ID switch) re-anchor the track
+        est.define_speed_zone("z", [(0, 0), (1000, 0), (1000, 1000), (0, 1000)], speed_limit_kmh=20.0)
+        self.assertIsNotNone(est.check_zone_violation(1, (130.0, 200.0)))
+        r_switch_1 = est.update_track(1, (800.0, 200.0), timestamp=0.4)
+        self.assertAlmostEqual(r_switch_1["kmh"], 36.0, places=2)
+        r_switch_2 = est.update_track(1, (815.0, 200.0), timestamp=0.5)
+        self.assertAlmostEqual(r_switch_2["kmh"], 54.0, places=2)
+        self.assertEqual(r_switch_2["acceleration_mps2"], 0.0)
+        # Active zone incident was reset during re-anchoring
+        self.assertNotIn((1, "z"), est._active_zone_violations)
+
+    def test_max_track_gap_reset_and_purge_stale_tracks(self):
+        est = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=5,
+            max_track_gap_sec=1.0,
+        )
+        est.define_speed_zone("z", [(0, 0), (500, 0), (500, 500), (0, 500)], speed_limit_kmh=20.0)
+
+        est.update_track(1, (100.0, 100.0), timestamp=0.0)
+        est.update_track(1, (120.0, 100.0), timestamp=0.1)  # 72 km/h
+        self.assertIsNotNone(est.check_zone_violation(1, (120.0, 100.0)))
+
+        # Track 1 disappears for 2.0s (> max_track_gap_sec=1.0) and re-appears elsewhere
+        reset_res = est.update_track(1, (400.0, 400.0), timestamp=2.1)
+        self.assertEqual(reset_res["kmh"], 0.0)
+        self.assertEqual(reset_res["direction"], "STATIONARY")
+        self.assertNotIn((1, "z"), est._active_zone_violations)
+        self.assertFalse(est.is_speeding(1, speed_limit_kmh=20.0))
+
+        # Track 2 is fresh at t=2.0, Track 1 is at t=2.1 -> purge stale older than 0.5s at t=2.6
+        est.update_track(2, (50.0, 50.0), timestamp=2.0)
+        purged = est.purge_stale_tracks(current_timestamp=2.6, max_age_sec=0.5)
+        self.assertEqual(purged, [2])
+        self.assertNotIn(2, est.tracks)
+        self.assertIn(1, est.tracks)
+
+        with self.assertRaises(ValueError):
+            est.purge_stale_tracks(current_timestamp=math.nan, max_age_sec=1.0)
+        with self.assertRaises(ValueError):
+            est.purge_stale_tracks(current_timestamp=3.0, max_age_sec=-0.1)
+
+    def test_zone_severity_matches_rounded_excess_and_analytics_median(self):
+        # Empty analytics includes median_speed_kmh = 0.0
+        self.assertEqual(self.estimator.get_traffic_flow_analytics()["median_speed_kmh"], 0.0)
+
+        # 20.8325 px in 0.1s = 208.325 px/s = 20.8325 m/s = 74.997 km/h
+        # Against 60.0 km/h limit: raw delta=14.997, rounded excess=15.00 -> MODERATE
+        self.estimator.define_speed_zone("z_mod", [(0, 0), (500, 0), (500, 500), (0, 500)], speed_limit_kmh=60.0)
+        self.estimator.update_track(1, (100.0, 100.0), timestamp=0.0)
+        self.estimator.update_track(1, (120.8325, 100.0), timestamp=0.1)
+        violation = self.estimator.check_zone_violation(1, (120.8325, 100.0))
+        self.assertEqual(violation["excess_kmh"], 15.0)
+        self.assertEqual(violation["severity"], "MODERATE")
+
+        # Add 2 more samples to verify median calculation on odd (3) and even (4) sample counts
+        self.estimator.update_track(2, (0.0, 0.0), timestamp=0.0)
+        self.estimator.update_track(2, (10.0, 0.0), timestamp=0.1)  # 36.0 km/h
+        self.estimator.update_track(3, (0.0, 0.0), timestamp=0.0)
+        self.estimator.update_track(3, (25.0, 0.0), timestamp=0.1)  # 90.0 km/h
+        stats_odd = self.estimator.get_traffic_flow_analytics()
+        self.assertAlmostEqual(stats_odd["median_speed_kmh"], 75.0, places=2)
+
+        self.estimator.update_track(4, (0.0, 0.0), timestamp=0.0)
+        self.estimator.update_track(4, (15.0, 0.0), timestamp=0.1)  # 54.0 km/h
+        # Sorted speeds: [36.0, 54.0, 74.997, 90.0] -> median = (54.0 + 74.997) / 2 = 64.50
+        stats_even = self.estimator.get_traffic_flow_analytics()
+        self.assertAlmostEqual(stats_even["median_speed_kmh"], 64.5, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
