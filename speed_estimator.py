@@ -13,6 +13,8 @@ class VehicleSpeedEstimator:
     using pixels-per-meter (PPM) scaling and rolling window trajectory smoothing.
     """
 
+    _SPEED_EPSILON = 1e-9
+
     def __init__(
         self,
         pixels_per_meter: float = 8.8,
@@ -76,15 +78,19 @@ class VehicleSpeedEstimator:
         return numeric
 
     @staticmethod
-    def _validate_point(pt: Any, name: str = "centroid") -> tuple[float, float]:
-        if isinstance(pt, (str, bytes)):
-            raise ValueError(f"{name} must be a 2D (x, y) coordinate")
+    def _sequence_length(value: Any, error_msg: str) -> int:
+        if isinstance(value, (str, bytes)):
+            raise ValueError(error_msg)
         try:
-            length = len(pt)
+            return len(value)
         except TypeError as exc:
-            raise ValueError(f"{name} must be a 2D (x, y) coordinate") from exc
-        if length != 2:
-            raise ValueError(f"{name} must be a 2D (x, y) coordinate")
+            raise ValueError(error_msg) from exc
+
+    @classmethod
+    def _validate_point(cls, pt: Any, name: str = "centroid") -> tuple[float, float]:
+        error_msg = f"{name} must be a 2D (x, y) coordinate"
+        if cls._sequence_length(pt, error_msg) != 2:
+            raise ValueError(error_msg)
         raw_x, raw_y = pt[0], pt[1]
         if isinstance(raw_x, bool) or isinstance(raw_y, bool):
             raise ValueError(f"{name} coordinates must be finite")
@@ -93,18 +99,20 @@ class VehicleSpeedEstimator:
             raise ValueError(f"{name} coordinates must be finite")
         return x, y
 
-    @staticmethod
+    @classmethod
     def _validate_homography_matrix(
+        cls,
         homography_matrix: Sequence[Sequence[float]] | None,
     ) -> list[list[float]] | None:
         if homography_matrix is None:
             return None
-        if isinstance(homography_matrix, (str, bytes)) or len(homography_matrix) != 3:
-            raise ValueError("homography_matrix must be a 3x3 matrix")
+        matrix_err = "homography_matrix must be a 3x3 matrix"
+        if cls._sequence_length(homography_matrix, matrix_err) != 3:
+            raise ValueError(matrix_err)
         validated: list[list[float]] = []
         for row in homography_matrix:
-            if isinstance(row, (str, bytes)) or len(row) != 3:
-                raise ValueError("homography_matrix must be a 3x3 matrix")
+            if cls._sequence_length(row, matrix_err) != 3:
+                raise ValueError(matrix_err)
             validated_row: list[float] = []
             for entry in row:
                 if isinstance(entry, bool):
@@ -165,17 +173,26 @@ class VehicleSpeedEstimator:
         Returns True if the observation should be accepted (either normal or 2-frame re-anchor),
         or False if it was held as a likely single-frame glitch.
         """
+        max_speed = self.max_speed_kmh
+        if max_speed is None:
+            return True
+
         history = self.tracks[track_id]
         ts_history = self._track_timestamps[track_id]
-        step_kmh = self._segment_speed_kmh(history[-1], ts_history[-1], projected_pt, current_ts)
-        if step_kmh <= self.max_speed_kmh:
+        step_kmh = self._segment_speed_kmh(
+            history[-1], ts_history[-1], projected_pt, current_ts
+        )
+        if step_kmh <= max_speed + self._SPEED_EPSILON:
             self._pending_outliers.pop(track_id, None)
             return True
 
         pending = self._pending_outliers.get(track_id)
         if pending is not None:
             cand_pt, cand_ts = pending
-            if self._segment_speed_kmh(cand_pt, cand_ts, projected_pt, current_ts) <= self.max_speed_kmh:
+            cand_speed = self._segment_speed_kmh(
+                cand_pt, cand_ts, projected_pt, current_ts
+            )
+            if cand_speed <= max_speed + self._SPEED_EPSILON:
                 # Two consecutive consistent observations confirm an ID switch / re-anchor.
                 history.clear()
                 ts_history.clear()
@@ -246,11 +263,10 @@ class VehicleSpeedEstimator:
         projected_pt = self._project_point((cx, cy))
 
         # Reset stale track state if the observation gap exceeds max_track_gap_sec
-        ts_history = self._track_timestamps.get(track_id)
         if (
             self.max_track_gap_sec is not None
-            and ts_history
-            and (current_ts - ts_history[-1]) > self.max_track_gap_sec
+            and latest_ts is not None
+            and (current_ts - latest_ts) > self.max_track_gap_sec
         ):
             self.purge_track(track_id)
 
@@ -329,7 +345,7 @@ class VehicleSpeedEstimator:
         last_speed_mps = self._last_speeds.get(track_id)
         if last_speed_mps is None:
             return False
-        return (last_speed_mps * 3.6) > limit
+        return (last_speed_mps * 3.6) > (limit + self._SPEED_EPSILON)
 
     @staticmethod
     def _classify_severity(excess_kmh: float) -> str:
@@ -395,8 +411,9 @@ class VehicleSpeedEstimator:
         if not isinstance(zone_id, str) or not zone_id.strip():
             raise ValueError("zone_id must be a non-empty string")
         validated_limit = self._validate_positive_finite(speed_limit_kmh, "speed_limit_kmh")
-        if len(polygon_bounds) < 3:
-            raise ValueError("polygon_bounds must contain at least 3 vertices")
+        bounds_err = "polygon_bounds must contain at least 3 vertices"
+        if self._sequence_length(polygon_bounds, bounds_err) < 3:
+            raise ValueError(bounds_err)
 
         validated_polygon: list[tuple[float, float]] = [
             self._validate_point(vertex, name="polygon vertex") for vertex in polygon_bounds
@@ -453,14 +470,9 @@ class VehicleSpeedEstimator:
         (highest excess speed). Continuous multi-frame violations inside the same zone update the
         active incident's peak speed instead of appending duplicate records to `self.violations`.
         """
-        if isinstance(centroid, (str, bytes)):
-            raise ValueError("centroid must be a 2D (x, y) coordinate")
-        try:
-            centroid_len = len(centroid)
-        except TypeError as exc:
-            raise ValueError("centroid must be a 2D (x, y) coordinate") from exc
-        if centroid_len != 2:
-            raise ValueError("centroid must be a 2D (x, y) coordinate")
+        centroid_err = "centroid must be a 2D (x, y) coordinate"
+        if self._sequence_length(centroid, centroid_err) != 2:
+            raise ValueError(centroid_err)
 
         last_speed_mps = self._last_speeds.get(track_id)
         if last_speed_mps is None:
@@ -472,7 +484,9 @@ class VehicleSpeedEstimator:
 
         for zone_id, zone_data in self.zones.items():
             limit = zone_data["speed_limit_kmh"]
-            if current_kmh > limit and self._point_in_polygon(centroid, zone_data["polygon"]):
+            if current_kmh > (limit + self._SPEED_EPSILON) and self._point_in_polygon(
+                centroid, zone_data["polygon"]
+            ):
                 violated_zones.append((zone_id, limit, current_kmh - limit))
             else:
                 self._active_zone_violations.pop((track_id, zone_id), None)
@@ -541,7 +555,9 @@ class VehicleSpeedEstimator:
         speed_85th = sorted_speeds[max(0, idx_85)]
         peak_speed = sorted_speeds[-1]
 
-        compliant_count = sum(1 for s in sorted_speeds if s <= ref_limit)
+        compliant_count = sum(
+            1 for s in sorted_speeds if s <= (ref_limit + self._SPEED_EPSILON)
+        )
         compliance_rate = (compliant_count / n) * 100.0
 
         return {
