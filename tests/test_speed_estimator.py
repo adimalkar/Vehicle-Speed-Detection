@@ -458,6 +458,63 @@ class TestVehicleSpeedEstimator(unittest.TestCase):
         stats_even = self.estimator.get_traffic_flow_analytics()
         self.assertAlmostEqual(stats_even["median_speed_kmh"], 64.5, places=2)
 
+    def test_exact_speed_threshold_not_falsely_flagged_by_float_precision(self):
+        # 15 px in 0.1s at 9.0 ppm = (150 / 9.0) * 3.6 = 60.0 km/h exactly,
+        # which evaluates to 60.00000000000001 in IEEE 754 float arithmetic.
+        est = VehicleSpeedEstimator(
+            pixels_per_meter=9.0,
+            fps=10.0,
+            smoothing_window=2,
+            max_speed_kmh=60.0,
+        )
+        est.define_speed_zone(
+            "z60", [(0, 0), (500, 0), (500, 500), (0, 500)], speed_limit_kmh=60.0
+        )
+        est.update_track(1, (0.0, 100.0), timestamp=0.0)
+        res = est.update_track(1, (15.0, 100.0), timestamp=0.1)
+        self.assertEqual(res["kmh"], 60.0)
+        self.assertFalse(est.is_speeding(1, speed_limit_kmh=60.0))
+        self.assertIsNone(est.check_zone_violation(1, (15.0, 100.0)))
+        analytics = est.get_traffic_flow_analytics(reference_speed_limit_kmh=60.0)
+        self.assertEqual(analytics["compliance_rate_pct"], 100.0)
+
+    def test_pending_outlier_reanchor_respects_latest_timestamp_for_gap(self):
+        est = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=5,
+            max_speed_kmh=180.0,
+            max_track_gap_sec=0.5,
+        )
+        est.update_track(1, (100.0, 200.0), timestamp=0.0)
+        est.update_track(1, (110.0, 200.0), timestamp=0.1)
+
+        # First ID-switch observation at t=0.5 (0.4s after t=0.1 <= 0.5s gap)
+        held = est.update_track(1, (800.0, 200.0), timestamp=0.5)
+        self.assertAlmostEqual(held["kmh"], 36.0, places=2)
+
+        # Confirming observation at t=0.7 is only 0.2s after pending outlier,
+        # so it must confirm the 2-frame re-anchor rather than purging the track.
+        reanchored = est.update_track(1, (815.0, 200.0), timestamp=0.7)
+        self.assertAlmostEqual(reanchored["kmh"], 27.0, places=2)
+        self.assertEqual(reanchored["direction"], "EASTBOUND")
+
+        # Exceeding max_track_gap_sec past the pending outlier timestamp purges cleanly
+        est.update_track(1, (100.0, 200.0), timestamp=0.8)
+        reset = est.update_track(1, (110.0, 200.0), timestamp=1.5)
+        self.assertEqual(reset["kmh"], 0.0)
+        self.assertEqual(reset["direction"], "STATIONARY")
+
+    def test_non_sequence_homography_and_zone_bounds_raise_value_error(self):
+        for bad_matrix in (123, [1, 2, 3], "bad"):
+            with self.assertRaises(ValueError):
+                VehicleSpeedEstimator(homography_matrix=bad_matrix)
+        for bad_bounds in (None, 123, "abc"):
+            with self.assertRaises(ValueError):
+                self.estimator.define_speed_zone(
+                    "bad", bad_bounds, speed_limit_kmh=50.0
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
