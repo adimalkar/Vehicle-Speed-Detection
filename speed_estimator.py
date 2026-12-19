@@ -151,6 +151,8 @@ class VehicleSpeedEstimator:
         ts_end: float,
     ) -> float:
         dt = ts_end - ts_start
+        if dt <= 0:
+            return math.inf
         dist = math.hypot(pt_end[0] - pt_start[0], pt_end[1] - pt_start[1])
         return ((dist / dt) / self.ppm) * 3.6
 
@@ -167,24 +169,32 @@ class VehicleSpeedEstimator:
         track_id: int,
         projected_pt: tuple[float, float],
         current_ts: float,
-    ) -> bool:
+    ) -> tuple[str, tuple[tuple[float, float], float] | None]:
         """
         Checks an incoming observation against `max_speed_kmh`.
-        Returns True if the observation should be accepted (either normal or 2-frame re-anchor),
-        or False if it was held as a likely single-frame glitch.
+        Returns (action, anchor) where action is one of:
+        - "accept": append observation onto existing track history
+        - "reanchor": confirm 2-frame ID switch anchored at `anchor`
+        - "hold": hold observation as a likely single-frame glitch
+        - "reset": valid history expired past `max_track_gap_sec`; restart fresh
         """
         max_speed = self.max_speed_kmh
         if max_speed is None:
-            return True
+            return "accept", None
 
         history = self.tracks[track_id]
         ts_history = self._track_timestamps[track_id]
-        step_kmh = self._segment_speed_kmh(
-            history[-1], ts_history[-1], projected_pt, current_ts
+        valid_gap_expired = (
+            self.max_track_gap_sec is not None
+            and (current_ts - ts_history[-1]) > self.max_track_gap_sec
         )
-        if step_kmh <= max_speed + self._SPEED_EPSILON:
-            self._pending_outliers.pop(track_id, None)
-            return True
+
+        if not valid_gap_expired:
+            step_kmh = self._segment_speed_kmh(
+                history[-1], ts_history[-1], projected_pt, current_ts
+            )
+            if step_kmh <= max_speed + self._SPEED_EPSILON:
+                return "accept", None
 
         pending = self._pending_outliers.get(track_id)
         if pending is not None:
@@ -193,19 +203,12 @@ class VehicleSpeedEstimator:
                 cand_pt, cand_ts, projected_pt, current_ts
             )
             if cand_speed <= max_speed + self._SPEED_EPSILON:
-                # Two consecutive consistent observations confirm an ID switch / re-anchor.
-                history.clear()
-                ts_history.clear()
-                history.append(cand_pt)
-                ts_history.append(cand_ts)
-                self._last_speeds.pop(track_id, None)
-                self._last_telemetry.pop(track_id, None)
-                self._pending_outliers.pop(track_id, None)
-                self._clear_active_zone_violations(track_id=track_id)
-                return True
+                return "reanchor", pending
 
-        self._pending_outliers[track_id] = (projected_pt, current_ts)
-        return False
+        if valid_gap_expired:
+            return "reset", None
+
+        return "hold", None
 
     def _project_point(self, pt: tuple[float, float]) -> tuple[float, float]:
         """Projects a 2D image point onto the flat road plane using the homography matrix."""
@@ -255,7 +258,16 @@ class VehicleSpeedEstimator:
 
         latest_ts = self._latest_track_timestamp(track_id)
         if current_ts is None:
-            current_ts = latest_ts + (1.0 / self.fps) if latest_ts is not None else 0.0
+            if latest_ts is not None:
+                next_ts = latest_ts + (1.0 / self.fps)
+                if not math.isfinite(next_ts) or next_ts <= latest_ts:
+                    raise ValueError(
+                        "cannot advance timestamp automatically; "
+                        "provide an explicit timestamp"
+                    )
+                current_ts = next_ts
+            else:
+                current_ts = 0.0
         elif latest_ts is not None and current_ts <= latest_ts:
             raise ValueError("timestamp must be strictly greater than previous track timestamp")
 
@@ -270,31 +282,53 @@ class VehicleSpeedEstimator:
         ):
             self.purge_track(track_id)
 
-        if track_id not in self.tracks:
-            self.tracks[track_id] = deque(maxlen=self.smoothing_window)
-            self._track_timestamps[track_id] = deque(maxlen=self.smoothing_window)
-
-        history = self.tracks[track_id]
-        ts_history = self._track_timestamps[track_id]
-
-        if self.max_speed_kmh is not None and history:
-            if not self._handle_outlier_step(track_id, projected_pt, current_ts):
-                return self._held_telemetry(track_id)
-
-        history.append(projected_pt)
-        ts_history.append(current_ts)
-
-        if len(history) < 2:
+        history = self.tracks.get(track_id)
+        ts_history = self._track_timestamps.get(track_id)
+        if not history or not ts_history:
+            self.tracks[track_id] = deque([projected_pt], maxlen=self.smoothing_window)
+            self._track_timestamps[track_id] = deque(
+                [current_ts], maxlen=self.smoothing_window
+            )
             return self._empty_telemetry()
 
-        # Calculate Euclidean displacement and actual elapsed time over the window
-        start_pt = history[0]
-        end_pt = history[-1]
+        action = "accept"
+        reanchor_anchor: tuple[tuple[float, float], float] | None = None
+        if self.max_speed_kmh is not None:
+            action, reanchor_anchor = self._handle_outlier_step(
+                track_id, projected_pt, current_ts
+            )
+            if action == "hold":
+                self._pending_outliers[track_id] = (projected_pt, current_ts)
+                return self._held_telemetry(track_id)
+            if action == "reset":
+                self.purge_track(track_id)
+                self.tracks[track_id] = deque(
+                    [projected_pt], maxlen=self.smoothing_window
+                )
+                self._track_timestamps[track_id] = deque(
+                    [current_ts], maxlen=self.smoothing_window
+                )
+                return self._empty_telemetry()
+
+        # Compute candidate window velocity before mutating track state
+        if action == "reanchor" and reanchor_anchor is not None:
+            start_pt, start_ts = reanchor_anchor
+            prev_ts = start_ts
+        elif len(history) == self.smoothing_window:
+            start_pt = history[1]
+            start_ts = ts_history[1]
+            prev_ts = ts_history[-1]
+        else:
+            start_pt = history[0]
+            start_ts = ts_history[0]
+            prev_ts = ts_history[-1]
+
+        end_pt = projected_pt
         dx = end_pt[0] - start_pt[0]
         dy = end_pt[1] - start_pt[1]
         pixel_distance = math.hypot(dx, dy)
 
-        elapsed_time = ts_history[-1] - ts_history[0]
+        elapsed_time = current_ts - start_ts
         if elapsed_time <= 0:
             return self._empty_telemetry()
 
@@ -303,6 +337,13 @@ class VehicleSpeedEstimator:
         meters_per_sec = pixels_per_sec / self.ppm
         kmh = meters_per_sec * 3.6
         mph = kmh * 0.621371
+        if not (
+            math.isfinite(pixels_per_sec)
+            and math.isfinite(meters_per_sec)
+            and math.isfinite(kmh)
+            and math.isfinite(mph)
+        ):
+            raise ValueError("computed velocity must be finite")
 
         # Heading & cardinal direction (image coordinates: Y increases downwards)
         if pixel_distance < 1e-9:
@@ -319,12 +360,31 @@ class VehicleSpeedEstimator:
             else:
                 cardinal = "WESTBOUND"
 
+        # Commit validated observation and reset prior state on 2-frame re-anchor
+        if action == "reanchor" and reanchor_anchor is not None:
+            cand_pt, cand_ts = reanchor_anchor
+            history.clear()
+            ts_history.clear()
+            history.append(cand_pt)
+            ts_history.append(cand_ts)
+            self._last_speeds.pop(track_id, None)
+            self._last_telemetry.pop(track_id, None)
+            self._pending_outliers.pop(track_id, None)
+            self._clear_active_zone_violations(track_id=track_id)
+        else:
+            self._pending_outliers.pop(track_id, None)
+
+        history.append(projected_pt)
+        ts_history.append(current_ts)
+
         # Acceleration estimation (m/s^2) using actual inter-frame delta time
-        dt = ts_history[-1] - ts_history[-2]
+        dt = current_ts - prev_ts
         last_speed = self._last_speeds.get(track_id)
         acceleration = 0.0
         if last_speed is not None and dt > 0:
-            acceleration = round((meters_per_sec - last_speed) / dt, 2)
+            raw_accel = (meters_per_sec - last_speed) / dt
+            if math.isfinite(raw_accel):
+                acceleration = round(raw_accel, 2)
         self._last_speeds[track_id] = meters_per_sec
         self.all_recorded_speeds.append(kmh)
 
@@ -474,8 +534,15 @@ class VehicleSpeedEstimator:
         if self._sequence_length(centroid, centroid_err) != 2:
             raise ValueError(centroid_err)
 
+        raw_x, raw_y = centroid[0], centroid[1]
+        parsed_pt: tuple[float, float] | None = None
+        if not (isinstance(raw_x, bool) or isinstance(raw_y, bool)):
+            cx, cy = float(raw_x), float(raw_y)
+            if math.isfinite(cx) and math.isfinite(cy):
+                parsed_pt = (cx, cy)
+
         last_speed_mps = self._last_speeds.get(track_id)
-        if last_speed_mps is None:
+        if last_speed_mps is None or parsed_pt is None:
             self._clear_active_zone_violations(track_id=track_id)
             return None
 
@@ -485,7 +552,7 @@ class VehicleSpeedEstimator:
         for zone_id, zone_data in self.zones.items():
             limit = zone_data["speed_limit_kmh"]
             if current_kmh > (limit + self._SPEED_EPSILON) and self._point_in_polygon(
-                centroid, zone_data["polygon"]
+                parsed_pt, zone_data["polygon"]
             ):
                 violated_zones.append((zone_id, limit, current_kmh - limit))
             else:

@@ -515,6 +515,134 @@ class TestVehicleSpeedEstimator(unittest.TestCase):
                     "bad", bad_bounds, speed_limit_kmh=50.0
                 )
 
+    def test_auto_timestamp_precision_loss_raises_without_corrupting_track(self):
+        for max_speed in (None, 180.0):
+            est = VehicleSpeedEstimator(
+                pixels_per_meter=10.0,
+                fps=30.0,
+                max_speed_kmh=max_speed,
+            )
+            est.update_track(1, (0.0, 0.0), timestamp=1e16)
+            with self.assertRaises(ValueError):
+                est.update_track(1, (10.0, 0.0))
+            self.assertEqual(list(est._track_timestamps[1]), [1e16])
+
+        est = VehicleSpeedEstimator(pixels_per_meter=10.0, fps=30.0)
+        est.update_track(1, (0.0, 0.0), timestamp=1e16)
+        with self.assertRaises(ValueError):
+            est.update_track(1, (10.0, 0.0))
+        # Explicit strictly increasing timestamp still works on uncorrupted state
+        res = est.update_track(1, (10.0, 0.0), timestamp=1e16 + 2.0)
+        self.assertAlmostEqual(res["pixels_per_sec"], 5.0, places=2)
+        self.assertEqual(est._segment_speed_kmh((0.0, 0.0), 1.0, (10.0, 0.0), 1.0), math.inf)
+
+    def test_non_finite_velocity_rejected_atomically_without_poisoning_analytics(self):
+        est = VehicleSpeedEstimator(pixels_per_meter=10.0, fps=10.0, smoothing_window=3)
+        est.update_track(1, (0.0, 0.0), timestamp=0.0)
+        with self.assertRaises(ValueError):
+            est.update_track(1, (10.0, 0.0), timestamp=1e-320)
+
+        self.assertEqual(list(est._track_timestamps[1]), [0.0])
+        self.assertNotIn(1, est._last_speeds)
+        self.assertEqual(est.all_recorded_speeds, [])
+        self.assertEqual(est.get_traffic_flow_analytics()["total_speed_samples"], 0)
+
+        # Track still accepts a valid observation afterward
+        res = est.update_track(1, (10.0, 0.0), timestamp=0.1)
+        self.assertAlmostEqual(res["kmh"], 36.0, places=2)
+        self.assertTrue(math.isfinite(est.get_traffic_flow_analytics()["mean_speed_kmh"]))
+
+        # Overflowing acceleration falls back safely to 0.0 with finite telemetry
+        est_acc = VehicleSpeedEstimator(pixels_per_meter=1.0, fps=10.0, smoothing_window=2)
+        est_acc.update_track(2, (0.0, 0.0), timestamp=0.0)
+        est_acc.update_track(2, (1e305, 0.0), timestamp=1.0)
+        res_acc = est_acc.update_track(2, (1e305, 0.0), timestamp=1.0 + 1e-10)
+        self.assertEqual(res_acc["acceleration_mps2"], 0.0)
+        self.assertTrue(math.isfinite(res_acc["kmh"]))
+
+    def test_check_zone_violation_validates_centroid_atomically(self):
+        # Empty zones and unknown track still reject malformed non-numeric centroids
+        with self.assertRaises(ValueError):
+            self.estimator.check_zone_violation(1, ("bad", 50.0))
+
+        # High-limit zone before active zone must not be popped when centroid is invalid
+        self.estimator.define_speed_zone(
+            "z_high", [(0, 0), (500, 0), (500, 500), (0, 500)], speed_limit_kmh=50.0
+        )
+        self.estimator.define_speed_zone(
+            "z_low", [(0, 0), (500, 0), (500, 500), (0, 500)], speed_limit_kmh=20.0
+        )
+        self.estimator.update_track(1, (10.0, 10.0), timestamp=0.0)
+        self.estimator.update_track(1, (20.0, 10.0), timestamp=0.1)  # 36 km/h
+        self.assertIsNotNone(self.estimator.check_zone_violation(1, (50.0, 50.0)))
+        self.assertIn((1, "z_low"), self.estimator._active_zone_violations)
+
+        with self.assertRaises(ValueError):
+            self.estimator.check_zone_violation(1, ("bad", 50.0))
+        self.assertIn((1, "z_low"), self.estimator._active_zone_violations)
+
+        # Bool and non-finite centroids still clear active violations and return None
+        self.assertIsNone(self.estimator.check_zone_violation(1, (True, 50.0)))
+        self.assertNotIn((1, "z_low"), self.estimator._active_zone_violations)
+
+    def test_pending_outlier_cannot_bypass_max_track_gap_on_resume_or_chain(self):
+        est = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=5,
+            max_speed_kmh=180.0,
+            max_track_gap_sec=0.5,
+        )
+        est.define_speed_zone(
+            "z", [(0, 0), (1000, 0), (1000, 1000), (0, 1000)], speed_limit_kmh=20.0
+        )
+        est.update_track(1, (100.0, 200.0), timestamp=0.0)
+        est.update_track(1, (110.0, 200.0), timestamp=0.1)  # 36 km/h
+        self.assertIsNotNone(est.check_zone_violation(1, (110.0, 200.0)))
+
+        # Hold an outlier at t=0.5 (gap from valid t=0.1 is 0.4s <= 0.5s)
+        held = est.update_track(1, (800.0, 200.0), timestamp=0.5)
+        self.assertAlmostEqual(held["kmh"], 36.0, places=2)
+
+        # Returning near old track at t=0.9 (0.8s after valid t=0.1 > 0.5s) resets
+        resumed = est.update_track(1, (120.0, 200.0), timestamp=0.9)
+        self.assertEqual(resumed["kmh"], 0.0)
+        self.assertEqual(resumed["direction"], "STATIONARY")
+        self.assertEqual(list(est._track_timestamps[1]), [0.9])
+        self.assertNotIn(1, est._pending_outliers)
+        self.assertNotIn((1, "z"), est._active_zone_violations)
+
+        # Chained unconfirmed outliers cannot pin stale history forever
+        est2 = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=5,
+            max_speed_kmh=180.0,
+            max_track_gap_sec=0.5,
+        )
+        est2.update_track(1, (100.0, 200.0), timestamp=0.0)
+        est2.update_track(1, (110.0, 200.0), timestamp=0.1)
+        est2.update_track(1, (800.0, 200.0), timestamp=0.5)  # pending at 0.5
+        reset = est2.update_track(1, (1800.0, 200.0), timestamp=0.9)  # unconfirmed, 0.8s > 0.5s
+        self.assertEqual(reset["kmh"], 0.0)
+        self.assertEqual(list(est2._track_timestamps[1]), [0.9])
+        self.assertNotIn(1, est2._pending_outliers)
+
+        # Pending confirmation still wins over stale history when valid gap expired
+        est3 = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=5,
+            max_speed_kmh=180.0,
+            max_track_gap_sec=0.5,
+        )
+        est3.update_track(1, (100.0, 200.0), timestamp=0.0)
+        est3.update_track(1, (110.0, 200.0), timestamp=0.1)
+        est3.update_track(1, (200.0, 200.0), timestamp=0.2)  # 324 km/h -> pending
+        reanchored = est3.update_track(1, (205.0, 200.0), timestamp=0.7)  # 0.5s after 0.2, 0.6s after 0.1
+        self.assertAlmostEqual(reanchored["kmh"], 3.6, places=2)
+        self.assertEqual(list(est3._track_timestamps[1]), [0.2, 0.7])
+
 
 if __name__ == "__main__":
     unittest.main()
