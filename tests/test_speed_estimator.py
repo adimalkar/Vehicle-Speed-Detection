@@ -643,6 +643,101 @@ class TestVehicleSpeedEstimator(unittest.TestCase):
         self.assertAlmostEqual(reanchored["kmh"], 3.6, places=2)
         self.assertEqual(list(est3._track_timestamps[1]), [0.2, 0.7])
 
+    def test_overlapping_zone_updates_active_outer_zone_peak_speed(self):
+        est = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=2,
+        )
+        est.define_speed_zone(
+            "corridor",
+            [(0, 0), (500, 0), (500, 500), (0, 500)],
+            speed_limit_kmh=80.0,
+        )
+        est.define_speed_zone(
+            "school_zone",
+            [(100, 100), (300, 100), (300, 300), (100, 300)],
+            speed_limit_kmh=40.0,
+        )
+
+        # Enter outer corridor at 90 km/h (MINOR: +10 km/h)
+        est.update_track(1, (50.0, 200.0), timestamp=0.0)
+        est.update_track(1, (75.0, 200.0), timestamp=0.1)
+        v_corridor = est.check_zone_violation(1, (75.0, 200.0))
+        self.assertIsNotNone(v_corridor)
+        self.assertEqual(v_corridor["zone_id"], "corridor")
+        self.assertEqual(v_corridor["severity"], "MINOR")
+
+        # Accelerate to 120 km/h while entering nested school zone (still in corridor)
+        est.update_track(1, (108.3333, 200.0), timestamp=0.2)
+        v_school = est.check_zone_violation(1, (200.0, 200.0))
+        self.assertIsNotNone(v_school)
+        self.assertEqual(v_school["zone_id"], "school_zone")
+        self.assertEqual(v_school["severity"], "CRITICAL")
+        self.assertEqual(len(est.violations), 2)
+
+        # Slow back to 90 km/h and exit school zone back into corridor:
+        # outer corridor incident retains the 120 km/h peak (CRITICAL: +40 km/h)
+        est.update_track(1, (133.3333, 200.0), timestamp=0.3)
+        v_back = est.check_zone_violation(1, (350.0, 200.0))
+        self.assertIsNotNone(v_back)
+        self.assertEqual(v_back["zone_id"], "corridor")
+        self.assertAlmostEqual(v_back["speed_kmh"], 120.0, places=1)
+        self.assertAlmostEqual(v_back["excess_kmh"], 40.0, places=1)
+        self.assertEqual(v_back["severity"], "CRITICAL")
+        self.assertEqual(len(est.violations), 2)
+
+    def test_numeric_overflow_guards_for_projection_elapsed_segment_and_analytics(self):
+        # Homography denominator overflow falls back to input point, not (0.0, 0.0)
+        h_z_overflow = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1e308, 0.0, 1.0]]
+        est_h = VehicleSpeedEstimator(homography_matrix=h_z_overflow)
+        self.assertEqual(est_h._project_point((10.0, 20.0)), (10.0, 20.0))
+
+        # Infinite elapsed_time is rejected atomically without recording 0.0 km/h
+        est_dt = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=2,
+        )
+        est_dt.update_track(1, (0.0, 0.0), timestamp=-1e308)
+        with self.assertRaises(ValueError):
+            est_dt.update_track(1, (10.0, 0.0), timestamp=1e308)
+        self.assertEqual(list(est_dt._track_timestamps[1]), [-1e308])
+        self.assertNotIn(1, est_dt._last_speeds)
+        self.assertEqual(est_dt.all_recorded_speeds, [])
+
+        # Large-coordinate collinear boundary check does not overflow cross product
+        self.assertTrue(
+            est_dt._point_on_segment(
+                (0.0, 0.0),
+                (-1e200, -1e200),
+                (1e200, 1e200),
+            )
+        )
+        self.assertFalse(
+            est_dt._point_on_segment(
+                (0.0, 1e190),
+                (-1e200, -1e200),
+                (1e200, 1e200),
+            )
+        )
+
+        # Analytics mean and median remain finite when summing large finite speeds
+        est_big = VehicleSpeedEstimator(
+            pixels_per_meter=1.0,
+            fps=10.0,
+            smoothing_window=2,
+        )
+        est_big.update_track(1, (0.0, 0.0), timestamp=0.0)
+        est_big.update_track(1, (4e306, 0.0), timestamp=0.1)
+        est_big.update_track(2, (0.0, 0.0), timestamp=0.0)
+        est_big.update_track(2, (4e306, 0.0), timestamp=0.1)
+        stats = est_big.get_traffic_flow_analytics()
+        self.assertTrue(math.isfinite(stats["mean_speed_kmh"]))
+        self.assertTrue(math.isfinite(stats["median_speed_kmh"]))
+        self.assertAlmostEqual(stats["mean_speed_kmh"], 1.44e308, delta=1e305)
+        self.assertAlmostEqual(stats["median_speed_kmh"], 1.44e308, delta=1e305)
+
 
 if __name__ == "__main__":
     unittest.main()

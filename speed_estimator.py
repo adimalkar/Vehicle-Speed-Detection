@@ -217,7 +217,7 @@ class VehicleSpeedEstimator:
             return x, y
 
         z = self.H[2][0] * x + self.H[2][1] * y + self.H[2][2]
-        if abs(z) < 1e-9:
+        if not math.isfinite(z) or abs(z) < 1e-9:
             return x, y
 
         proj_x = (self.H[0][0] * x + self.H[0][1] * y + self.H[0][2]) / z
@@ -329,6 +329,8 @@ class VehicleSpeedEstimator:
         pixel_distance = math.hypot(dx, dy)
 
         elapsed_time = current_ts - start_ts
+        if not math.isfinite(elapsed_time):
+            raise ValueError("elapsed time must be finite")
         if elapsed_time <= 0:
             return self._empty_telemetry()
 
@@ -435,7 +437,9 @@ class VehicleSpeedEstimator:
         seg_len = math.hypot(dx, dy)
         if seg_len <= tol:
             return math.hypot(px - x1, py - y1) <= tol
-        perp_dist = abs((px - x1) * dy - (py - y1) * dx) / seg_len
+        ux = dx / seg_len
+        uy = dy / seg_len
+        perp_dist = abs((px - x1) * uy - (py - y1) * ux)
         return perp_dist <= tol
 
     def _clear_active_zone_violations(
@@ -561,30 +565,37 @@ class VehicleSpeedEstimator:
         if not violated_zones:
             return None
 
+        rounded_speed = round(current_kmh, 2)
+        for zone_id, _limit, delta in violated_zones:
+            active_violation = self._active_zone_violations.get((track_id, zone_id))
+            if (
+                active_violation is not None
+                and rounded_speed > active_violation["speed_kmh"]
+            ):
+                rounded_zone_excess = round(delta, 2)
+                active_violation["speed_kmh"] = rounded_speed
+                active_violation["excess_kmh"] = rounded_zone_excess
+                active_violation["severity"] = self._classify_severity(
+                    rounded_zone_excess
+                )
+
         best_zone_id, best_limit, best_delta = max(
             violated_zones,
             key=lambda item: (item[2], -item[1]),
         )
-        rounded_speed = round(current_kmh, 2)
-        rounded_excess = round(best_delta, 2)
-        severity = self._classify_severity(rounded_excess)
         active_key = (track_id, best_zone_id)
         existing = self._active_zone_violations.get(active_key)
-
         if existing is not None:
-            if rounded_speed > existing["speed_kmh"]:
-                existing["speed_kmh"] = rounded_speed
-                existing["excess_kmh"] = rounded_excess
-                existing["severity"] = severity
             return existing
 
+        rounded_excess = round(best_delta, 2)
         violation = {
             "track_id": track_id,
             "zone_id": best_zone_id,
             "speed_kmh": rounded_speed,
             "speed_limit_kmh": round(best_limit, 2),
             "excess_kmh": rounded_excess,
-            "severity": severity,
+            "severity": self._classify_severity(rounded_excess),
         }
         self._active_zone_violations[active_key] = violation
         self.violations.append(violation)
@@ -611,13 +622,18 @@ class VehicleSpeedEstimator:
 
         sorted_speeds = sorted(self.all_recorded_speeds)
         n = len(sorted_speeds)
-        mean_speed = sum(sorted_speeds) / n
-        mid = n // 2
-        median_speed = (
-            sorted_speeds[mid]
-            if n % 2 == 1
-            else (sorted_speeds[mid - 1] + sorted_speeds[mid]) / 2.0
+        raw_mean = sum(sorted_speeds) / n
+        mean_speed = (
+            raw_mean
+            if math.isfinite(raw_mean)
+            else sum(s / n for s in sorted_speeds)
         )
+        mid = n // 2
+        if n % 2 == 1:
+            median_speed = sorted_speeds[mid]
+        else:
+            lo, hi = sorted_speeds[mid - 1], sorted_speeds[mid]
+            median_speed = lo + (hi - lo) / 2.0
         idx_85 = min(math.ceil(0.85 * n) - 1, n - 1)
         speed_85th = sorted_speeds[max(0, idx_85)]
         peak_speed = sorted_speeds[-1]
