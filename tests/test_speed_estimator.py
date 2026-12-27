@@ -738,6 +738,97 @@ class TestVehicleSpeedEstimator(unittest.TestCase):
         self.assertAlmostEqual(stats["mean_speed_kmh"], 1.44e308, delta=1e305)
         self.assertAlmostEqual(stats["median_speed_kmh"], 1.44e308, delta=1e305)
 
+    def test_polygon_raycast_and_segment_overflow_safety(self):
+        # Negative-slope diagonal x + y = 0: (-1e190, 0) is strictly inside
+        poly_neg = [(-1e200, -1e200), (1e200, -1e200), (-1e200, 1e200)]
+        self.assertTrue(self.estimator._point_in_polygon((-1e190, 0.0), poly_neg))
+        self.assertFalse(self.estimator._point_in_polygon((1e190, 0.0), poly_neg))
+
+        # Positive-slope diagonal x = y: (1e190, 0) is strictly outside
+        poly_pos = [(-1e200, -1e200), (1e200, 1e200), (-1e200, 1e200)]
+        self.assertFalse(self.estimator._point_in_polygon((1e190, 0.0), poly_pos))
+        self.assertTrue(self.estimator._point_in_polygon((-1e190, 0.0), poly_pos))
+
+        # Extreme coordinates spanning [-1.5e308, 1.5e308] (dx, dy, hypot overflow)
+        poly_extreme = [
+            (-1.5e308, -1.5e308),
+            (1.5e308, -1.5e308),
+            (-1.5e308, 1.5e308),
+        ]
+        self.assertTrue(self.estimator._point_in_polygon((-0.5e308, 0.0), poly_extreme))
+        self.assertFalse(self.estimator._point_in_polygon((0.5e308, 0.0), poly_extreme))
+        self.assertTrue(
+            self.estimator._point_on_segment(
+                (0.0, 0.0), (-1.5e308, -1.5e308), (1.5e308, 1.5e308)
+            )
+        )
+        self.assertTrue(
+            self.estimator._point_on_segment(
+                (1.5e308, 1.5e308), (-1.5e308, -1.5e308), (1.5e308, 1.5e308)
+            )
+        )
+        self.assertFalse(
+            self.estimator._point_on_segment(
+                (0.0, 1e295), (-1.5e308, -1.5e308), (1.5e308, 1.5e308)
+            )
+        )
+
+        # Tiny segment near tol boundary preserves exact Euclidean length check
+        self.assertTrue(
+            self.estimator._point_on_segment(
+                (8e-10, 8e-10), (0.0, 0.0), (8e-10, 8e-10)
+            )
+        )
+        self.assertFalse(
+            self.estimator._point_on_segment(
+                (0.0, 2e-9), (0.0, 0.0), (8e-10, 8e-10)
+            )
+        )
+
+        # Non-sequence point raises ValueError consistently with other APIs
+        for bad_pt in (123, None, "ab"):
+            with self.assertRaises(ValueError):
+                self.estimator._point_in_polygon(bad_pt, poly_neg)
+
+    def test_infinite_segment_dt_rejected_without_poisoning_pending_outlier(self):
+        est = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=2,
+            max_speed_kmh=180.0,
+        )
+        # Direct helper never returns 0.0 or nan for overflowing dt
+        self.assertEqual(
+            est._segment_speed_kmh((0.0, 0.0), -1e308, (1e308, 0.0), 1e308),
+            math.inf,
+        )
+        self.assertEqual(
+            est._segment_speed_kmh((-1e308, 0.0), -1e308, (1e308, 0.0), 1e308),
+            math.inf,
+        )
+
+        # update_track rejects infinite dt atomically instead of holding as outlier
+        est.update_track(1, (-1e308, 0.0), timestamp=-1e308)
+        with self.assertRaises(ValueError):
+            est.update_track(1, (1e308, 0.0), timestamp=1e308)
+        self.assertEqual(list(est._track_timestamps[1]), [-1e308])
+        self.assertNotIn(1, est._pending_outliers)
+        self.assertEqual(est.all_recorded_speeds, [])
+
+        # With max_track_gap_sec enabled, infinite dt still resets cleanly
+        est_gap = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=2,
+            max_speed_kmh=180.0,
+            max_track_gap_sec=1.0,
+        )
+        est_gap.update_track(1, (-1e308, 0.0), timestamp=-1e308)
+        reset = est_gap.update_track(1, (1e308, 0.0), timestamp=1e308)
+        self.assertEqual(reset["kmh"], 0.0)
+        self.assertEqual(reset["direction"], "STATIONARY")
+        self.assertEqual(list(est_gap._track_timestamps[1]), [1e308])
+
 
 if __name__ == "__main__":
     unittest.main()

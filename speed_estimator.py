@@ -151,7 +151,7 @@ class VehicleSpeedEstimator:
         ts_end: float,
     ) -> float:
         dt = ts_end - ts_start
-        if dt <= 0:
+        if not math.isfinite(dt) or dt <= 0:
             return math.inf
         dist = math.hypot(pt_end[0] - pt_start[0], pt_end[1] - pt_start[1])
         return ((dist / dt) / self.ppm) * 3.6
@@ -294,6 +294,11 @@ class VehicleSpeedEstimator:
         action = "accept"
         reanchor_anchor: tuple[tuple[float, float], float] | None = None
         if self.max_speed_kmh is not None:
+            if (
+                self.max_track_gap_sec is None
+                and not math.isfinite(current_ts - ts_history[-1])
+            ):
+                raise ValueError("elapsed time must be finite")
             action, reanchor_anchor = self._handle_outlier_step(
                 track_id, projected_pt, current_ts
             )
@@ -434,12 +439,30 @@ class VehicleSpeedEstimator:
             return False
         dx = x2 - x1
         dy = y2 - y1
-        seg_len = math.hypot(dx, dy)
-        if seg_len <= tol:
-            return math.hypot(px - x1, py - y1) <= tol
-        ux = dx / seg_len
-        uy = dy / seg_len
-        perp_dist = abs((px - x1) * uy - (py - y1) * ux)
+        pdx = px - x1
+        pdy = py - y1
+        if not (
+            math.isfinite(dx)
+            and math.isfinite(dy)
+            and math.isfinite(pdx)
+            and math.isfinite(pdy)
+        ):
+            dx = x2 * 0.5 - x1 * 0.5
+            dy = y2 * 0.5 - y1 * 0.5
+            pdx = px * 0.5 - x1 * 0.5
+            pdy = py * 0.5 - y1 * 0.5
+            tol *= 0.5
+        max_d = max(abs(dx), abs(dy))
+        if max_d <= tol:
+            seg_len = math.hypot(dx, dy)
+            if seg_len <= tol:
+                return math.hypot(pdx, pdy) <= tol
+        nx = dx / max_d
+        ny = dy / max_d
+        seg_len = math.hypot(nx, ny)
+        ux = nx / seg_len
+        uy = ny / seg_len
+        perp_dist = abs(pdx * uy - pdy * ux)
         return perp_dist <= tol
 
     def _clear_active_zone_violations(
@@ -498,8 +521,9 @@ class VehicleSpeedEstimator:
         """
         Boundary-inclusive ray casting algorithm to determine if a 2D centroid lies inside or on polygon bounds.
         """
-        if isinstance(pt, (str, bytes)) or len(pt) != 2:
-            raise ValueError("centroid must be a 2D (x, y) coordinate")
+        centroid_err = "centroid must be a 2D (x, y) coordinate"
+        if self._sequence_length(pt, centroid_err) != 2:
+            raise ValueError(centroid_err)
         if isinstance(pt[0], bool) or isinstance(pt[1], bool):
             return False
         x, y = float(pt[0]), float(pt[1])
@@ -516,7 +540,16 @@ class VehicleSpeedEstimator:
                 return True
             if y > min(p1y, p2y) and y <= max(p1y, p2y) and x <= max(p1x, p2x):
                 if p1y != p2y:
-                    x_inters = (y - p1y) * (p2x - p1x) / (p2y - p1y) + p1x
+                    dy = p2y - p1y
+                    if math.isfinite(dy):
+                        t = (y - p1y) / dy
+                    else:
+                        t = (y * 0.5 - p1y * 0.5) / (p2y * 0.5 - p1y * 0.5)
+                    dx = p2x - p1x
+                    if math.isfinite(dx):
+                        x_inters = p1x + t * dx
+                    else:
+                        x_inters = p1x * (1.0 - t) + p2x * t
                 if p1x == p2x or x <= x_inters:
                     inside = not inside
             p1x, p1y = p2x, p2y
