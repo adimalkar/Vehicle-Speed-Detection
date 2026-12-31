@@ -13,7 +13,8 @@ class VehicleSpeedEstimator:
     using pixels-per-meter (PPM) scaling and rolling window trajectory smoothing.
     """
 
-    _SPEED_EPSILON = 1e-9
+    # Relative tolerance for floating-point drift when comparing speeds to limits
+    _SPEED_EPSILON = 1e-12
 
     def __init__(
         self,
@@ -76,6 +77,14 @@ class VehicleSpeedEstimator:
         if not math.isfinite(numeric) or numeric <= 0:
             raise ValueError(f"{name} must be a positive finite number")
         return numeric
+
+    @classmethod
+    def _within_speed_limit(cls, speed_kmh: float, limit_kmh: float) -> bool:
+        return (speed_kmh - limit_kmh) <= (limit_kmh * cls._SPEED_EPSILON)
+
+    @classmethod
+    def _exceeds_speed_limit(cls, speed_kmh: float, limit_kmh: float) -> bool:
+        return (speed_kmh - limit_kmh) > (limit_kmh * cls._SPEED_EPSILON)
 
     @staticmethod
     def _sequence_length(value: Any, error_msg: str) -> int:
@@ -193,7 +202,7 @@ class VehicleSpeedEstimator:
             step_kmh = self._segment_speed_kmh(
                 history[-1], ts_history[-1], projected_pt, current_ts
             )
-            if step_kmh <= max_speed + self._SPEED_EPSILON:
+            if self._within_speed_limit(step_kmh, max_speed):
                 return "accept", None
 
         pending = self._pending_outliers.get(track_id)
@@ -202,7 +211,7 @@ class VehicleSpeedEstimator:
             cand_speed = self._segment_speed_kmh(
                 cand_pt, cand_ts, projected_pt, current_ts
             )
-            if cand_speed <= max_speed + self._SPEED_EPSILON:
+            if self._within_speed_limit(cand_speed, max_speed):
                 return "reanchor", pending
 
         if valid_gap_expired:
@@ -412,7 +421,7 @@ class VehicleSpeedEstimator:
         last_speed_mps = self._last_speeds.get(track_id)
         if last_speed_mps is None:
             return False
-        return (last_speed_mps * 3.6) > (limit + self._SPEED_EPSILON)
+        return self._exceeds_speed_limit(last_speed_mps * 3.6, limit)
 
     @staticmethod
     def _classify_severity(excess_kmh: float) -> str:
@@ -588,7 +597,7 @@ class VehicleSpeedEstimator:
 
         for zone_id, zone_data in self.zones.items():
             limit = zone_data["speed_limit_kmh"]
-            if current_kmh > (limit + self._SPEED_EPSILON) and self._point_in_polygon(
+            if self._exceeds_speed_limit(current_kmh, limit) and self._point_in_polygon(
                 parsed_pt, zone_data["polygon"]
             ):
                 violated_zones.append((zone_id, limit, current_kmh - limit))
@@ -672,7 +681,7 @@ class VehicleSpeedEstimator:
         peak_speed = sorted_speeds[-1]
 
         compliant_count = sum(
-            1 for s in sorted_speeds if s <= (ref_limit + self._SPEED_EPSILON)
+            1 for s in sorted_speeds if self._within_speed_limit(s, ref_limit)
         )
         compliance_rate = (compliant_count / n) * 100.0
 
