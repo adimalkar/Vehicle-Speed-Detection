@@ -1,4 +1,5 @@
 import math
+import sys
 import unittest
 
 from speed_estimator import VehicleSpeedEstimator
@@ -828,6 +829,111 @@ class TestVehicleSpeedEstimator(unittest.TestCase):
         self.assertEqual(reset["kmh"], 0.0)
         self.assertEqual(reset["direction"], "STATIONARY")
         self.assertEqual(list(est_gap._track_timestamps[1]), [1e308])
+
+    def test_speed_threshold_tolerance_scales_across_small_and_large_limits(self):
+        # Small limit (1e-10 km/h): 3.6x limit must not be masked by a fixed 1e-9 eps
+        est_small = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=2,
+            max_speed_kmh=1e-10,
+        )
+        est_small.update_track(1, (0.0, 0.0), timestamp=0.0)
+        est_small.update_track(1, (1e-10, 0.0), timestamp=0.1)  # 3.6e-10 km/h
+        self.assertEqual(est_small.all_recorded_speeds, [])
+        self.assertIn(1, est_small._pending_outliers)
+
+        # Without outlier ceiling, small-limit speeding is detected everywhere
+        est_small_open = VehicleSpeedEstimator(
+            pixels_per_meter=10.0,
+            fps=10.0,
+            smoothing_window=2,
+        )
+        est_small_open.define_speed_zone(
+            "z_small",
+            [(0, 0), (100, 0), (100, 100), (0, 100)],
+            speed_limit_kmh=1e-10,
+        )
+        est_small_open.update_track(1, (0.0, 0.0), timestamp=0.0)
+        est_small_open.update_track(1, (1e-10, 0.0), timestamp=0.1)
+        self.assertTrue(est_small_open.is_speeding(1, speed_limit_kmh=1e-10))
+        self.assertIsNotNone(est_small_open.check_zone_violation(1, (10.0, 10.0)))
+        small_stats = est_small_open.get_traffic_flow_analytics(
+            reference_speed_limit_kmh=1e-10
+        )
+        self.assertEqual(small_stats["compliance_rate_pct"], 0.0)
+
+        # Exact small-limit motion with 1-ULP drift remains compliant
+        dx_small_exact = (1e-10 * 9.0 * 0.1) / 3.6
+        est_small_exact = VehicleSpeedEstimator(
+            pixels_per_meter=9.0,
+            fps=10.0,
+            smoothing_window=2,
+            max_speed_kmh=1e-10,
+        )
+        est_small_exact.update_track(1, (0.0, 0.0), timestamp=0.0)
+        est_small_exact.update_track(1, (dx_small_exact, 0.0), timestamp=0.1)
+        self.assertEqual(len(est_small_exact.all_recorded_speeds), 1)
+        self.assertFalse(est_small_exact.is_speeding(1, speed_limit_kmh=1e-10))
+
+        # Large exact limit (1e9 km/h): 250_000_000 px / 0.1s at 9 ppm evaluates to
+        # 1e9 + 1.19e-7 km/h in float64 (> 1e9 + 1e-9), yet must remain compliant.
+        est_big = VehicleSpeedEstimator(
+            pixels_per_meter=9.0,
+            fps=10.0,
+            smoothing_window=2,
+            max_speed_kmh=1e9,
+        )
+        est_big.define_speed_zone(
+            "z_big",
+            [(0, 0), (1e10, 0), (1e10, 1e10), (0, 1e10)],
+            speed_limit_kmh=1e9,
+        )
+        est_big.update_track(1, (0.0, 0.0), timestamp=0.0)
+        est_big.update_track(1, (250_000_000.0, 0.0), timestamp=0.1)
+        self.assertEqual(len(est_big.all_recorded_speeds), 1)
+        self.assertFalse(est_big.is_speeding(1, speed_limit_kmh=1e9))
+        self.assertIsNone(est_big.check_zone_violation(1, (10.0, 10.0)))
+        big_stats = est_big.get_traffic_flow_analytics(
+            reference_speed_limit_kmh=1e9
+        )
+        self.assertEqual(big_stats["compliance_rate_pct"], 100.0)
+
+        # Genuinely exceeding 1e9 by 0.5 km/h is still flagged (not swallowed)
+        dx_big_over = ((1e9 + 0.5) * 9.0 * 0.1) / 3.6
+        est_big_over = VehicleSpeedEstimator(
+            pixels_per_meter=9.0,
+            fps=10.0,
+            smoothing_window=2,
+        )
+        est_big_over.update_track(1, (0.0, 0.0), timestamp=0.0)
+        est_big_over.update_track(1, (dx_big_over, 0.0), timestamp=0.1)
+        self.assertTrue(est_big_over.is_speeding(1, speed_limit_kmh=1e9))
+
+        # Pending-outlier 2-frame reanchor also uses scaled tolerance at 1e9 km/h
+        est_reanchor = VehicleSpeedEstimator(
+            pixels_per_meter=9.0,
+            fps=10.0,
+            smoothing_window=2,
+            max_speed_kmh=1e9,
+        )
+        est_reanchor.update_track(1, (0.0, 0.0), timestamp=0.0)
+        est_reanchor.update_track(1, (1e9, 0.0), timestamp=0.1)  # held outlier
+        self.assertIn(1, est_reanchor._pending_outliers)
+        reanchored = est_reanchor.update_track(
+            1, (1e9 + 250_000_000.0, 0.0), timestamp=0.2
+        )
+        self.assertEqual(reanchored["kmh"], 1e9)
+        self.assertNotIn(1, est_reanchor._pending_outliers)
+
+        # Helper boundary safety for inf, nan, and float max
+        fmax = sys.float_info.max
+        self.assertTrue(VehicleSpeedEstimator._within_speed_limit(fmax, fmax))
+        self.assertFalse(VehicleSpeedEstimator._exceeds_speed_limit(fmax, fmax))
+        self.assertFalse(VehicleSpeedEstimator._within_speed_limit(math.inf, 100.0))
+        self.assertTrue(VehicleSpeedEstimator._exceeds_speed_limit(math.inf, 100.0))
+        self.assertFalse(VehicleSpeedEstimator._within_speed_limit(math.nan, 100.0))
+        self.assertFalse(VehicleSpeedEstimator._exceeds_speed_limit(math.nan, 100.0))
 
 
 if __name__ == "__main__":
